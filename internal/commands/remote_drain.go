@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"time"
 
 	"qi/internal/config"
 	"qi/internal/remotequeue"
@@ -26,6 +27,12 @@ func (a queueAdapter) Pull(ctx context.Context, limit int) ([]service.RemoteTask
 	}
 	out := make([]service.RemoteTask, 0, len(tasks))
 	for _, t := range tasks {
+		// created_at is unix seconds (worker/schema.sql); 0/absent stays the
+		// zero time so the drainer falls back to the drain time.
+		var createdAt time.Time
+		if t.CreatedAt > 0 {
+			createdAt = time.Unix(t.CreatedAt, 0)
+		}
 		out = append(out, service.RemoteTask{
 			ID:        t.ID,
 			Text:      t.Text,
@@ -34,6 +41,7 @@ func (a queueAdapter) Pull(ctx context.Context, limit int) ([]service.RemoteTask
 			Client:    t.Client,
 			Due:       t.Due,
 			Scheduled: t.Scheduled,
+			CreatedAt: createdAt,
 		})
 	}
 	return out, nil
