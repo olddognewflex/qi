@@ -20,6 +20,9 @@ type RemoteTask struct {
 	Client    string
 	Due       string // "YYYY-MM-DD" or ""
 	Scheduled string // "YYYY-MM-DD" or ""
+	// CreatedAt is when the row was queued remotely (the Worker's created_at);
+	// zero when the queue did not say. A capture is stamped with it (QI-16).
+	CreatedAt time.Time
 }
 
 // RemoteQueue is the transport the drainer needs. The command layer supplies a
@@ -42,6 +45,26 @@ type DrainService struct {
 	Captures CaptureService // sink for kind="capture" rows
 	Queue    RemoteQueue
 	IsClient func(string) bool // closure over Config.ClientByName; may be nil
+	Now      func() time.Time  // drain clock; nil means time.Now (tests inject)
+}
+
+// maxCreatedAtSkew is how far in the future (by the drain clock) a remote
+// created_at may be and still be trusted: phone/Worker clocks drift a little.
+// Anything further ahead (a bad clock, or milliseconds sent as seconds) is
+// not a real capture time.
+const maxCreatedAtSkew = 5 * time.Minute
+
+// remoteCaptureTime picks the time to stamp a drained capture with: the remote
+// created_at when it is set and sane, else the drain time.
+func (s DrainService) remoteCaptureTime(createdAt time.Time) time.Time {
+	now := time.Now()
+	if s.Now != nil {
+		now = s.Now()
+	}
+	if createdAt.IsZero() || createdAt.Unix() <= 0 || createdAt.After(now.Add(maxCreatedAtSkew)) {
+		return now
+	}
+	return createdAt
 }
 
 // DrainFailure records one task that could not be written, for deadlettering
@@ -133,7 +156,9 @@ func (s DrainService) Drain(ctx context.Context, limit int) (DrainSummary, error
 			}
 
 		case "capture":
-			if err := s.Captures.Capture(rt.Text); err != nil {
+			// Stamp with the remote capture time, not the drain time, so inbox
+			// date proposals anchor to when it was written (QI-16).
+			if err := s.Captures.CaptureAt(rt.Text, s.remoteCaptureTime(rt.CreatedAt)); err != nil {
 				return summary, fmt.Errorf("drain: write capture %s: %w", rt.ID, err)
 			}
 

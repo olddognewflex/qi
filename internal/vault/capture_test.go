@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestWriteCapture(t *testing.T) {
@@ -93,5 +94,44 @@ func TestWriteCapture_NoCollision(t *testing.T) {
 		if !strings.Contains(string(data), want.text) {
 			t.Fatalf("file %q missing %q", want.path, want.text)
 		}
+	}
+}
+
+func TestWriteCaptureAt_UsesGivenTime(t *testing.T) {
+	dir := t.TempDir()
+	at := time.Date(2026, 12, 7, 9, 0, 7, 0, time.Local)
+	path, err := WriteCaptureAt(dir, "  pay bill tomorrow  ", at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := filepath.Base(path); got != "2026-12-07-090007.md" {
+		t.Errorf("name = %q", got)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "2026-12-07 09:00:07\n\npay bill tomorrow\n"; string(b) != want {
+		t.Errorf("content = %q, want %q", b, want)
+	}
+}
+
+// A time.Time in another zone is written in local time, the zone the inbox
+// parses filenames and headers in. The odd +05:30 offset differs from any
+// host zone the test might run in (UTC included), so dropping the
+// conversion fails here.
+func TestWriteCaptureAt_NormalizesToLocal(t *testing.T) {
+	dir := t.TempDir()
+	at := time.Date(2026, 12, 7, 9, 0, 7, 0, time.Local)
+	foreign := at.In(time.FixedZone("X", 5*3600+1800))
+	if _, off := at.Zone(); off == 5*3600+1800 {
+		t.Skip("host zone is +05:30; foreign zone would equal local")
+	}
+	path, err := WriteCaptureAt(dir, "x", foreign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := filepath.Base(path); got != "2026-12-07-090007.md" {
+		t.Errorf("name = %q, want local-time name", got)
 	}
 }
