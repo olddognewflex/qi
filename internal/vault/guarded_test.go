@@ -65,3 +65,22 @@ func TestWriteGuarded_ConcurrentModification(t *testing.T) {
 		t.Errorf("file must be untouched on guard failure, got %q", b)
 	}
 }
+
+// QI-15: a freshly configured client vault has no 10-tasks/ yet; the first
+// projection write must create the missing parent dirs, not fail in CreateTemp.
+func TestWriteGuarded_CreatesMissingParentDir(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "client-vault", "10-tasks", "acme-billing.md")
+	if err := WriteGuarded(path, []byte("- [ ] task\n"), time.Time{}); err != nil {
+		t.Fatalf("guarded create with missing parent dir should succeed: %v", err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read written file: %v", err)
+	}
+	if string(b) != "- [ ] task\n" {
+		t.Errorf("content = %q", b)
+	}
+	if info, err := os.Stat(filepath.Dir(path)); err != nil || !info.IsDir() {
+		t.Errorf("parent dir not created as a directory (err = %v)", err)
+	}
+}
