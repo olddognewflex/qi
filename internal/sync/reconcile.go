@@ -290,11 +290,27 @@ func gatherCanonFiles(tasksDir string) (map[string]fileState, error) {
 }
 
 // gatherProjectionFiles reads each configured project vault's projection file.
+//
+// Each projection's root must already exist (see requireProjectionRoot). An
+// absent projection file reads as an empty projection, which is right for a
+// new project but wrong when the vault itself is missing (typo, moved,
+// unmounted): every previously synced id would then look "deleted in
+// projection" and be removed from canon, and the write would create a fake
+// vault tree (writeFileAtomic creates missing parent dirs, QI-15). So a
+// missing root fails the run before Decide; subdirectories inside an existing
+// vault (e.g. a fresh 10-tasks/) are still created on write.
+//
+// Only a missing root is caught. A vault whose root exists but whose
+// projection file has not arrived yet (a partial Obsidian Sync) still reads
+// as an empty projection.
 func gatherProjectionFiles(vaults []config.ProjectConfig) (map[string]fileState, error) {
 	out := make(map[string]fileState)
 	for _, pv := range vaults {
 		if isSyncConflict(filepath.Base(pv.File)) {
 			continue
+		}
+		if err := requireProjectionRoot(pv); err != nil {
+			return nil, err
 		}
 		fs, err := readFileState(pv.File)
 		if err != nil {
@@ -303,6 +319,35 @@ func gatherProjectionFiles(vaults []config.ProjectConfig) (map[string]fileState,
 		out[pv.File] = fs
 	}
 	return out, nil
+}
+
+// requireProjectionRoot errors unless the directory that anchors pv's
+// projection file exists and is a directory. For a file inside the vault the
+// anchor is the vault root, so missing subdirectories may still be created on
+// write. For a file outside it (an absolute task_file/path escape) or with no
+// VaultPath, the anchor is the file's own directory: nothing is created
+// outside a known vault.
+func requireProjectionRoot(pv config.ProjectConfig) error {
+	what, root := "projection dir", filepath.Dir(pv.File)
+	hint := "create it, or put task_file inside the vault"
+	if pv.VaultPath != "" {
+		if rel, err := filepath.Rel(pv.VaultPath, pv.File); err == nil &&
+			rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			what, root = "vault", pv.VaultPath
+			hint = "check vault_path; sync never creates a vault root"
+		}
+	}
+	info, err := os.Stat(root)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return fmt.Errorf("project %q: %s %s not found (%s)", pv.Project, what, root, hint)
+		}
+		return fmt.Errorf("project %q: stat %s %s: %w", pv.Project, what, root, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("project %q: %s %s is not a directory", pv.Project, what, root)
+	}
+	return nil
 }
 
 // readFileState captures the mtime then the parsed tasks of a file. mtime is

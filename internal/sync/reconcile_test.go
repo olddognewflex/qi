@@ -124,6 +124,79 @@ func TestReconcile_NewOnMain_ReachesProjection(t *testing.T) {
 	}
 }
 
+// QI-15: a freshly configured client vault has no 10-tasks/ dir yet. The
+// first reconcile must create it and write the projection, not fail the run.
+func TestReconcile_MissingProjectionDir_Created(t *testing.T) {
+	h := newHarness(t)
+	if err := os.RemoveAll(filepath.Dir(h.projFile)); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, h.canonFoo, "- [ ] alpha #foo ^qi-00000001\n")
+
+	h.reconcile()
+
+	got := readFile(t, h.projFile)
+	if !strings.Contains(got, "qi-00000001") || !strings.Contains(got, "alpha") {
+		t.Errorf("projection missing new task: %q", got)
+	}
+}
+
+// QI-15 guard: creating missing dirs must stop at the vault root. A project
+// whose vault_path does not exist (typo, renamed, not yet synced to this
+// machine) must fail the run, not get a fake vault tree created for it.
+func TestReconcile_MissingVaultRoot_Errors(t *testing.T) {
+	h := newHarness(t)
+	missing := filepath.Join(t.TempDir(), "no-such-vault")
+	h.cfg.Projects[0].VaultPath = missing
+	h.cfg.Projects[0].File = filepath.Join(missing, "10-tasks", "foo.md")
+	writeFile(t, h.canonFoo, "- [ ] alpha #foo ^qi-00000001\n")
+
+	_, err := Reconcile(h.cfg, h.idx, false)
+	if err == nil || !strings.Contains(err.Error(), "no-such-vault") {
+		t.Fatalf("want error naming the missing vault, got %v", err)
+	}
+	if _, statErr := os.Stat(missing); !os.IsNotExist(statErr) {
+		t.Errorf("missing vault root was created (stat err = %v)", statErr)
+	}
+}
+
+// A projection file configured outside its vault (absolute task_file/path)
+// gets no vault-root protection, so its own dir must already exist: nothing
+// is auto-created outside a known vault.
+func TestReconcile_OutOfVaultProjectionDirMissing_Errors(t *testing.T) {
+	h := newHarness(t)
+	external := filepath.Join(t.TempDir(), "elsewhere", "tasks")
+	h.cfg.Projects[0].File = filepath.Join(external, "foo.md")
+	writeFile(t, h.canonFoo, "- [ ] alpha #foo ^qi-00000001\n")
+
+	_, err := Reconcile(h.cfg, h.idx, false)
+	if err == nil || !strings.Contains(err.Error(), external) {
+		t.Fatalf("want error naming the missing projection dir, got %v", err)
+	}
+	if _, statErr := os.Stat(external); !os.IsNotExist(statErr) {
+		t.Errorf("out-of-vault dir was created (stat err = %v)", statErr)
+	}
+}
+
+// A vault that synced before and then vanished (moved, unmounted) reads as
+// an empty projection; without the guard every synced id would hit "deleted
+// in projection" and be removed from canon.
+func TestReconcile_VanishedVault_KeepsCanon(t *testing.T) {
+	h := newHarness(t)
+	writeFile(t, h.canonFoo, "- [ ] alpha #foo ^qi-00000001\n")
+	h.reconcile()
+
+	if err := os.RemoveAll(h.cfg.Projects[0].VaultPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Reconcile(h.cfg, h.idx, false); err == nil {
+		t.Fatal("want error for vanished vault, got nil")
+	}
+	if got := readFile(t, h.canonFoo); !strings.Contains(got, "qi-00000001") {
+		t.Errorf("canon lost task after vault vanished: %q", got)
+	}
+}
+
 func TestReconcile_NewFromProject_MintedAndIngested(t *testing.T) {
 	h := newHarness(t)
 	// id-less line in projection -> mint + ingest to canon.

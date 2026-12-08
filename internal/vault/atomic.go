@@ -12,8 +12,15 @@ import (
 // a crash mid-write ever observes a partially written file — the vault's
 // canonical markdown stays intact even if the process dies. Replaces direct
 // os.WriteFile for any full-file rewrite of a tracked vault file.
+//
+// Missing parent directories are created first (QI-15): a freshly configured
+// client vault has no 10-tasks/ yet, and its first sync projection write must
+// create it rather than fail in CreateTemp.
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create dir: %w", err)
+	}
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return fmt.Errorf("create temp: %w", err)

@@ -63,8 +63,9 @@ func RegisterSessionLog(r *tools.Registry, dailyPathFor func(time.Time) string) 
 
 // appendSessionLog appends a timestamped line to the ## Logs section of the
 // daily note for now. Empty text is rejected. now is injected so tests control
-// the HH:MM stamp. AppendToSection creates the section/file on demand but does
-// NOT create the parent directory, so it is ensured here first.
+// the HH:MM stamp. AppendToSection creates the section/file (and, since
+// QI-15, its parent directory) on demand; the explicit MkdirAll below keeps
+// the dir error attributed to this skill.
 func appendSessionLog(dailyPathFor func(time.Time) string, now time.Time, text string) (sessionLogOutput, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
