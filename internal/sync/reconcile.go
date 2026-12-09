@@ -308,11 +308,15 @@ func gatherCanonFiles(tasksDir string) (map[string]fileState, error) {
 // Only a missing root is caught here. A vault whose root exists but whose
 // projection file has not arrived yet (a partial Obsidian Sync) is caught
 // after the base is loaded, by requireSyncedProjectionFiles.
+//
+// A configured project whose files look like sync-conflict copies is refused
+// (see requireSyncableNames) rather than skipped, so every configured
+// projection is gathered and seen by the guards.
 func gatherProjectionFiles(vaults []config.ProjectConfig) (map[string]fileState, error) {
 	out := make(map[string]fileState)
 	for _, pv := range vaults {
-		if isSyncConflict(filepath.Base(pv.File)) {
-			continue
+		if err := requireSyncableNames(pv); err != nil {
+			return nil, err
 		}
 		if err := requireProjectionRoot(pv); err != nil {
 			return nil, err
@@ -324,6 +328,26 @@ func gatherProjectionFiles(vaults []config.ProjectConfig) (map[string]fileState,
 		out[pv.File] = fs
 	}
 	return out, nil
+}
+
+// requireSyncableNames errors when a configured project's projection file, or
+// its canon file in the main vault (<flattened tag>.md), has a name the scans
+// skip as an Obsidian Sync conflict copy (isSyncConflict). Skipping is right
+// for real conflict copies, but a configured path that matches can only lose
+// tasks: sync writes the file, the next pass ignores it, and the tasks look
+// deleted on that side (Case 5 for a projection, Case 6 for canon). Found in
+// the Copilot review of #100.
+func requireSyncableNames(pv config.ProjectConfig) error {
+	if isSyncConflict(filepath.Base(pv.File)) {
+		return fmt.Errorf("project %q: task_file %s looks like a sync-conflict copy and would be ignored by sync "+
+			"(set task_file to a name without \"sync-conflict\"/\"conflicted copy\" and move the file there)",
+			pv.Project, pv.File)
+	}
+	if canonName := flattenProject(pv.Project) + ".md"; isSyncConflict(canonName) {
+		return fmt.Errorf("project %q: its main-vault task file %s looks like a sync-conflict copy and would be ignored by sync (rename the project)",
+			pv.Project, canonName)
+	}
+	return nil
 }
 
 // requireSyncedProjectionFiles errors when a gathered projection file is
@@ -347,9 +371,6 @@ func gatherProjectionFiles(vaults []config.ProjectConfig) (map[string]fileState,
 // fresh projection from canon and seeds the base; what qi sees when the real
 // file lands depends on Obsidian Sync's merge (its conflict copies are
 // ignored by gather).
-//
-// Files gatherProjectionFiles skipped (sync-conflict copies) are not in
-// projFiles and are not checked.
 func requireSyncedProjectionFiles(vaults []config.ProjectConfig, projFiles map[string]fileState,
 	canon, proj map[string]domain.Task, base map[string]index.SyncBase) error {
 	atRisk := make(map[string]int)

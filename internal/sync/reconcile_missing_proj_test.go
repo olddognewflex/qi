@@ -2,6 +2,7 @@ package sync
 
 import (
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -206,5 +207,41 @@ func TestReconcile_MissingFileTaskReassignedAway_Proceeds(t *testing.T) {
 	}
 	if _, err := os.Stat(h.projFile); !os.IsNotExist(err) {
 		t.Errorf("foo projection was recreated (stat err = %v)", err)
+	}
+}
+
+// Copilot review on #100: a configured projection path that looks like an
+// Obsidian Sync conflict copy is skipped by gather, so the missing-file guard
+// never sees it and Case 5 deletes the synced tasks from canon. Such a path
+// can only lose tasks (sync writes it, then ignores it), so it is refused.
+func TestReconcile_ConfiguredProjectionLooksLikeConflictCopy_Errors(t *testing.T) {
+	h := newHarness(t)
+	writeFile(t, h.canonFoo, "- [ ] alpha #foo ^qi-00000001\n")
+	h.reconcile()
+
+	renamed := strings.TrimSuffix(h.projFile, ".md") + ".sync-conflict-20261209.md"
+	if err := os.Rename(h.projFile, renamed); err != nil {
+		t.Fatal(err)
+	}
+	h.cfg.Projects[0].File = renamed
+
+	_, err := Reconcile(h.cfg, h.idx, false)
+	if err == nil || !strings.Contains(err.Error(), renamed) {
+		t.Fatalf("want error naming the conflict-copy-looking task_file, got %v", err)
+	}
+	if got := readFile(t, h.canonFoo); !strings.Contains(got, "qi-00000001") {
+		t.Errorf("canon lost task: %q", got)
+	}
+}
+
+// Same trap on the canon side: a project tag whose canon file name
+// (<tag>.md) looks like a conflict copy is skipped by the canon scan.
+func TestReconcile_ProjectTagLooksLikeConflictCopy_Errors(t *testing.T) {
+	h := newHarness(t, "fix-sync-conflict")
+	// A neutral task_file, so only the canon-name check can fire.
+	h.cfg.Projects[0].File = filepath.Join(filepath.Dir(h.projFile), "tasks.md")
+	_, err := Reconcile(h.cfg, h.idx, false)
+	if err == nil || !strings.Contains(err.Error(), "fix-sync-conflict.md") || !strings.Contains(err.Error(), "rename the project") {
+		t.Fatalf("want canon-name error naming fix-sync-conflict.md, got %v", err)
 	}
 }
