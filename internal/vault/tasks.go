@@ -243,7 +243,14 @@ func ReadTasks(path string) ([]domain.Task, error) {
 	if err := EnsureTaskFile(path); err != nil {
 		return nil, err
 	}
+	return ReadExistingTasks(path)
+}
 
+// ReadExistingTasks parses the tasks in path without creating it (unlike
+// ReadTasks). An absent file is an error wrapping fs.ErrNotExist. The sync
+// engine uses it so a gather never plants an empty file in a client vault,
+// which the next pass would read as "every task deleted" (QI-17).
+func ReadExistingTasks(path string) ([]domain.Task, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("open task file: %w", err)

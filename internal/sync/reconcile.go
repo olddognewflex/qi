@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -46,13 +47,14 @@ type Indexer interface {
 	CommitSyncState(upserts []index.SyncBase, deletes []string) error
 }
 
-// fileState is a canon/projection file read at gather: its absolute path, the
-// mtime captured when read, the tasks parsed from it, and (for projection
-// files) the owning project that ID-less lines are forced to.
+// fileState is a canon/projection file read at gather: its absolute path,
+// whether it existed, the mtime captured when read (zero when absent), and
+// the tasks parsed from it.
 type fileState struct {
-	path  string
-	mtime time.Time
-	tasks []domain.Task
+	path   string
+	exists bool // false: the file was absent at gather (mtime zero, no tasks)
+	mtime  time.Time
+	tasks  []domain.Task
 }
 
 // Reconcile runs one global bidirectional sync. On TOCTOU abort it re-gathers
@@ -119,6 +121,9 @@ func reconcileOnce(cfg config.Config, idx Indexer, tasksDir string, dryRun bool)
 	base, err := idx.LoadSyncState()
 	if err != nil {
 		return Report{}, false, fmt.Errorf("load sync state: %w", err)
+	}
+	if err := requireSyncedProjectionFiles(cfg.Projects, projFiles, canon, proj, base); err != nil {
+		return Report{}, false, err
 	}
 
 	syncedProjects := make(map[string]struct{}, len(cfg.Projects))
@@ -300,9 +305,9 @@ func gatherCanonFiles(tasksDir string) (map[string]fileState, error) {
 // missing root fails the run before Decide; subdirectories inside an existing
 // vault (e.g. a fresh 10-tasks/) are still created on write.
 //
-// Only a missing root is caught. A vault whose root exists but whose
-// projection file has not arrived yet (a partial Obsidian Sync) still reads
-// as an empty projection.
+// Only a missing root is caught here. A vault whose root exists but whose
+// projection file has not arrived yet (a partial Obsidian Sync) is caught
+// after the base is loaded, by requireSyncedProjectionFiles.
 func gatherProjectionFiles(vaults []config.ProjectConfig) (map[string]fileState, error) {
 	out := make(map[string]fileState)
 	for _, pv := range vaults {
@@ -319,6 +324,55 @@ func gatherProjectionFiles(vaults []config.ProjectConfig) (map[string]fileState,
 		out[pv.File] = fs
 	}
 	return out, nil
+}
+
+// requireSyncedProjectionFiles errors when a gathered projection file is
+// absent but tasks this machine synced to it are still in canon (QI-17). An
+// absent file reads as an empty projection, so each such id would fall into
+// engine Case 5 ("deleted in projection") and be deleted from canon. That is
+// right only when the user really emptied the file; an absent file far more
+// likely means the vault is being re-synced to this machine and the file has
+// not arrived yet, or it was moved or renamed, or task_file changed. So
+// refuse before Decide, writing nothing and committing no base. Every
+// offending project is reported.
+//
+// Only the ids Case 5 would delete are counted: base row for this project,
+// still in canon under it, and absent from every projection. A project with
+// none — never synced, or its synced tasks since deleted or reassigned —
+// proceeds and gets its file created. A present-but-empty file is an
+// explicit "delete these" and is not refused.
+//
+// The sync base is machine-local (qi.db), so this cannot catch a machine
+// that never synced the project (empty base): there the first pass writes a
+// fresh projection from canon and seeds the base; what qi sees when the real
+// file lands depends on Obsidian Sync's merge (its conflict copies are
+// ignored by gather).
+//
+// Files gatherProjectionFiles skipped (sync-conflict copies) are not in
+// projFiles and are not checked.
+func requireSyncedProjectionFiles(vaults []config.ProjectConfig, projFiles map[string]fileState,
+	canon, proj map[string]domain.Task, base map[string]index.SyncBase) error {
+	atRisk := make(map[string]int)
+	for id, b := range base {
+		c, inCanon := canon[id]
+		if _, inProj := proj[id]; !inCanon || inProj || c.Project != b.Project {
+			continue
+		}
+		atRisk[b.Project]++
+	}
+	var errs []error
+	for _, pv := range vaults {
+		fs, ok := projFiles[pv.File]
+		if !ok || fs.exists {
+			continue
+		}
+		if n := atRisk[pv.Project]; n > 0 {
+			errs = append(errs, fmt.Errorf("project %q: projection file %s missing but %d synced task(s) still in canon "+
+				"(wait for the vault to sync, or restore/move the file; create it empty only to delete them from canon)",
+				pv.Project, pv.File, n))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // requireProjectionRoot errors unless the directory that anchors pv's
@@ -350,35 +404,27 @@ func requireProjectionRoot(pv config.ProjectConfig) error {
 	return nil
 }
 
-// readFileState captures the mtime then the parsed tasks of a file. mtime is
-// read first so it reflects the on-disk state no later than the content read; a
-// write that lands between the two only makes the guard stricter (false abort,
-// then retry), never looser.
+// readFileState captures the mtime then the parsed tasks of a file. One stat
+// decides existence (ReadFileMtime is zero only for an absent file); an
+// absent file yields exists=false and is never created. mtime is read first
+// so it reflects the on-disk state no later than the content read; a write
+// that lands between the two only makes the TOCTOU guard stricter (false
+// abort, then retry), never looser. A file deleted after the stat is still
+// read through its open descriptor, or fails here with an error — it is
+// never read as empty (QI-17).
 func readFileState(path string) (fileState, error) {
 	mtime, err := vault.ReadFileMtime(path)
 	if err != nil {
 		return fileState{}, err
 	}
-	tasks, err := readTasksIfExists(path)
+	if mtime.IsZero() {
+		return fileState{path: path}, nil
+	}
+	tasks, err := vault.ReadExistingTasks(path)
 	if err != nil {
-		return fileState{}, err
+		return fileState{}, fmt.Errorf("read %s: %w", path, err)
 	}
-	return fileState{path: path, mtime: mtime, tasks: tasks}, nil
-}
-
-// readTasksIfExists parses tasks from path, treating an absent file as empty.
-func readTasksIfExists(path string) ([]domain.Task, error) {
-	if _, err := os.Stat(path); err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("stat %s: %w", path, err)
-	}
-	tasks, err := vault.ReadTasks(path)
-	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", path, err)
-	}
-	return tasks, nil
+	return fileState{path: path, exists: true, mtime: mtime, tasks: tasks}, nil
 }
 
 // renderTargets maps the plan's per-project task sets onto absolute file paths.

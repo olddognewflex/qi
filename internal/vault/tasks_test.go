@@ -1,7 +1,9 @@
 package vault
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -770,5 +772,20 @@ func TestParseTaskLine_NumericHashIsNotATag(t *testing.T) {
 				t.Errorf("round-trip changed line:\n got %q\nwant %q", out, tc.line)
 			}
 		})
+	}
+}
+
+// ReadExistingTasks never creates the file (QI-17): sync's gather must not
+// plant an empty projection in a client vault.
+func TestReadExistingTasks_AbsentErrorsWithoutCreating(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "10-tasks", "foo.md")
+	if _, err := ReadExistingTasks(path); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("want fs.ErrNotExist, got %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("file was created (stat err = %v)", err)
+	}
+	if _, err := os.Stat(filepath.Dir(path)); !os.IsNotExist(err) {
+		t.Errorf("dir was created (stat err = %v)", err)
 	}
 }
